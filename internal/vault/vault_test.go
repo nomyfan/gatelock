@@ -139,7 +139,7 @@ func TestCreateSetResolveWithKeychain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Secret{{"PORT", []byte("5432"), false}, {"TOKEN", []byte("sk_live_123"), true}}
+	want := []Secret{{Key: "PORT", Value: []byte("5432")}, {Key: "TOKEN", Value: []byte("sk_live_123"), Sensitive: true}}
 	if len(secrets) != 2 || secrets[0].Key != want[0].Key || !bytes.Equal(secrets[1].Value, want[1].Value) || secrets[0].Sensitive || !secrets[1].Sensitive {
 		t.Fatalf("got %+v", secrets)
 	}
@@ -711,5 +711,60 @@ func TestRemoteLeftOutOfTheMetaWhileOff(t *testing.T) {
 	data, _ := os.ReadFile(metas[0])
 	if strings.Contains(string(data), "remote") {
 		t.Fatalf("meta has remote while off:\n%s", data)
+	}
+}
+
+// A disabled env is kept and shown in the app, but commands go without it,
+// across a reopen, until it is enabled again; while masked, it is handed
+// to them still, to mask, marked disabled.
+func TestDisabledEnv(t *testing.T) {
+	dir := t.TempDir()
+	kc := &fakeKeychain{items: map[string]string{}}
+	v, err := Open(dir, kc, &fakeAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Create("dev", []byte("pw"), true, Policy{Mode: Every}); err != nil {
+		t.Fatal(err)
+	}
+	v.SetEnv("dev", "TOKEN", []byte("tok"))
+	v.SetEnv("dev", "PORT", []byte("5432"))
+	if err := v.SetDisabled("dev", "TOKEN", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetDisabled("dev", "MISSING", true); err == nil {
+		t.Fatal("disabled an env the vault lacks")
+	}
+	v, err = Open(dir, kc, &fakeAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := func(secrets []Secret) (out []string) {
+		for _, s := range secrets {
+			out = append(out, s.Key)
+		}
+		return out
+	}
+	vt, _ := v.Vault("dev")
+	if len(vt.Envs) != 2 || vt.Envs[0].Disabled || !vt.Envs[1].Disabled {
+		t.Fatalf("envs %+v", vt.Envs)
+	}
+	secrets, err := v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" || secrets[0].Disabled || !secrets[1].Disabled {
+		t.Fatalf("command got %+v, %v", secrets, err)
+	}
+	v.SetSensitive("dev", "TOKEN", false)
+	secrets, err = v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT]" {
+		t.Fatalf("command got %v unmasked, %v", keys(secrets), err)
+	}
+	secrets, err = v.Resolve(context.Background(), "dev", "show")
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" {
+		t.Fatalf("app got %v, %v", keys(secrets), err)
+	}
+	v.SetDisabled("dev", "TOKEN", false)
+	secrets, _ = v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" {
+		t.Fatalf("command got %v once enabled", keys(secrets))
 	}
 }

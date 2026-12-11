@@ -12,6 +12,7 @@ import (
 	"gatelock/internal/ipc"
 	"gatelock/internal/launch"
 	"gatelock/internal/redact"
+	"gatelock/internal/vault"
 )
 
 // Exit codes of `gatelock run` for its own failures, as env(1) and the
@@ -81,14 +82,7 @@ func runCommand(args []string) int {
 		return fail(err)
 	}
 
-	env := os.Environ()
-	var masks []redact.Secret
-	for _, s := range secrets {
-		env = setEnv(env, s.Key, string(s.Value))
-		if s.Sensitive {
-			masks = append(masks, redact.Secret{Label: name + "/" + s.Key, Value: s.Value})
-		}
-	}
+	env, masks := runEnv(os.Environ(), name, secrets)
 	var record io.Writer = session
 	if noRecordOutput {
 		record = nil
@@ -122,6 +116,21 @@ func runCommand(args []string) int {
 }
 
 // setEnv sets key in env, replacing what it held.
+// runEnv lays the vault's secrets over env, but for those disabled, and
+// returns the masks of those sensitive, disabled or not.
+func runEnv(env []string, name string, secrets []vault.Secret) ([]string, []redact.Secret) {
+	var masks []redact.Secret
+	for _, s := range secrets {
+		if !s.Disabled {
+			env = setEnv(env, s.Key, string(s.Value))
+		}
+		if s.Sensitive {
+			masks = append(masks, redact.Secret{Label: name + "/" + s.Key, Value: s.Value})
+		}
+	}
+	return env, masks
+}
+
 func setEnv(env []string, key, value string) []string {
 	prefix := key + "="
 	out := env[:0]

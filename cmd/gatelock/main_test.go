@@ -251,6 +251,23 @@ func TestSetEnvReplacesInEnviron(t *testing.T) {
 	}
 }
 
+// A disabled env stays out of the command's env, but is masked if it is
+// sensitive.
+func TestRunEnvLeavesOutDisabled(t *testing.T) {
+	env, masks := runEnv([]string{"PATH=/bin", "TOKEN=caller"}, "prod", []vault.Secret{
+		{Key: "PORT", Value: []byte("5432")},
+		{Key: "SECRET", Value: []byte("s3"), Sensitive: true},
+		{Key: "TOKEN", Value: []byte("tok"), Sensitive: true, Disabled: true},
+	})
+	if strings.Join(env, " ") != "PATH=/bin TOKEN=caller PORT=5432 SECRET=s3" {
+		t.Fatalf("env %v", env)
+	}
+	if len(masks) != 2 || masks[0].Label != "prod/SECRET" || string(masks[0].Value) != "s3" ||
+		masks[1].Label != "prod/TOKEN" || string(masks[1].Value) != "tok" {
+		t.Fatalf("masks %+v", masks)
+	}
+}
+
 // An activity found lost on opening has no end, so no time it took.
 func TestWhenLostWithoutEnd(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
@@ -1193,5 +1210,46 @@ func TestReachCheckedOnPairing(t *testing.T) {
 	}
 	if !tt.HasText("Checking that Telegram can be reached") {
 		t.Fatalf("%q", tt.Texts())
+	}
+}
+
+// An env's Use switch disables it, and enables it again.
+func TestDisableEnv(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	tt := ui.NewTester(a.mainView, 960, 640)
+	tt.Click("Use PORT in commands")
+	tt.Advance(time.Second)
+	snapshot(t, tt, "env-disabled")
+	vt, _ := a.vaults.Vault("prod-api")
+	if !vt.Envs[0].Disabled || vt.Envs[1].Disabled {
+		t.Fatalf("envs %+v", vt.Envs)
+	}
+	tt.Click("Use PORT in commands")
+	tt.Frame()
+	vt, _ = a.vaults.Vault("prod-api")
+	if vt.Envs[0].Disabled {
+		t.Fatalf("envs %+v", vt.Envs)
+	}
+}
+
+// At the window's least width, with the sidebar shown, a row leaves its
+// value room and keeps its buttons in sight, the short value's warning
+// and all.
+func TestEnvRowFitsNarrowWindow(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	a.vaults.SetSensitive("prod-api", "PORT", true)
+	a.refresh()
+	a.view.revealedVault, a.view.revealed = "prod-api", map[string]string{"PORT": "54", "STRIPE_KEY": "sk_live_1"}
+	tt := ui.NewTester(a.mainView, 720, 480)
+	snapshot(t, tt, "env-narrow")
+	if !tt.HasText("Short: masks may hit other output") {
+		t.Fatal("no warning for a short value")
+	}
+	value, _ := tt.Find("Copy the value of PORT")
+	del, _ := tt.Find("Delete…") // PORT's, the first
+	if value.W < 20 || del.W == 0 || del.X+del.W > 720 {
+		t.Fatalf("value %+v, delete %+v", value, del)
 	}
 }

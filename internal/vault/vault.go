@@ -107,6 +107,9 @@ type Env struct {
 	Key       string
 	Sensitive bool
 	UpdatedAt time.Time
+	// Disabled is whether commands go without it; it is kept, and shown
+	// in the app, all the same.
+	Disabled bool
 }
 
 // Secret is an env's value, as Resolve hands it out.
@@ -114,6 +117,9 @@ type Secret struct {
 	Key       string
 	Value     []byte
 	Sensitive bool
+	// Disabled is whether commands go without it, as Env.Disabled; one
+	// still masked is handed out to commands only to mask it.
+	Disabled bool
 }
 
 // Prompt is what the user is asked to approve.
@@ -199,6 +205,8 @@ type metaEnv struct {
 	Key       string    `json:"key"`
 	Sensitive bool      `json:"sensitive"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// Disabled is left out while off, as in the metas written before it.
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 // Open opens the store kept in dir, creating it if need be.
@@ -445,6 +453,18 @@ func (s *Store) SetSensitive(name, key string, sensitive bool) error {
 	})
 }
 
+// SetDisabled sets whether commands go without key.
+func (s *Store) SetDisabled(name, key string, disabled bool) error {
+	return s.update(name, func(sv *stored) error {
+		i := sv.env(key)
+		if i < 0 {
+			return fmt.Errorf("no env %s", key)
+		}
+		sv.meta.Envs[i].Disabled = disabled
+		return nil
+	})
+}
+
 // RenameEnv renames the env old to new, which need not be unlocked: the
 // value stays encrypted as it was. Renaming to a key the vault has is
 // ErrKeyExists.
@@ -559,19 +579,21 @@ func DotenvExample(envs []Env) []byte {
 // error, which also dismisses the question asked. It is for the user in
 // the app, who is asked at the Mac.
 func (s *Store) Resolve(ctx context.Context, name, reason string) ([]Secret, error) {
-	return s.resolve(ctx, Prompt{Vault: name, Reason: reason})
+	return s.resolve(ctx, Prompt{Vault: name, Reason: reason}, false)
 }
 
 // ResolveRemote is Resolve for a command, which the user may approve away
 // from the Mac too, if the vault allows it; command is where reason names
-// the command, as Prompt.Command.
+// the command, as Prompt.Command. It leaves out the envs disabled, but
+// for those masked, which a command is still to have masked in its output.
 func (s *Store) ResolveRemote(ctx context.Context, name, reason string, command [2]int) ([]Secret, error) {
-	return s.resolve(ctx, Prompt{Vault: name, Reason: reason, Command: command, Remote: true})
+	return s.resolve(ctx, Prompt{Vault: name, Reason: reason, Command: command, Remote: true}, true)
 }
 
 // resolve resolves the vault p names, asking with p if need be; p.Remote
-// asks for it to be set, if the vault allows it.
-func (s *Store) resolve(ctx context.Context, p Prompt) ([]Secret, error) {
+// asks for it to be set, if the vault allows it. command leaves out the
+// envs a command has no use for: those disabled and not masked.
+func (s *Store) resolve(ctx context.Context, p Prompt, command bool) ([]Secret, error) {
 	name := p.Vault
 	identity, err := s.unlock(ctx, p)
 	if err != nil {
@@ -584,6 +606,9 @@ func (s *Store) resolve(ctx context.Context, p Prompt) ([]Secret, error) {
 		return nil, ErrNotFound
 	}
 	envs := slices.Clone(sv.meta.Envs)
+	if command {
+		envs = slices.DeleteFunc(envs, func(e metaEnv) bool { return e.Disabled && !e.Sensitive })
+	}
 	// Read with s.mu held, so that renaming or deleting an env can't take
 	// a file the meta names away before it is read.
 	data := make([][]byte, len(envs))
@@ -606,7 +631,7 @@ func (s *Store) resolve(ctx context.Context, p Prompt) ([]Secret, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decrypt %s: %w", e.Key, err)
 		}
-		secrets[i] = Secret{Key: e.Key, Value: value, Sensitive: e.Sensitive}
+		secrets[i] = Secret{Key: e.Key, Value: value, Sensitive: e.Sensitive, Disabled: e.Disabled}
 	}
 	return secrets, nil
 }

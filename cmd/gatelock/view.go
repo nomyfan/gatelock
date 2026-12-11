@@ -427,41 +427,55 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 		// The value shown, if it is, to edit rather than type anew.
 		v.form = envForm{open: true, from: e.Key, key: e.Key, value: value, was: value, mask: e.Sensitive}
 	}
-	ui.Row(c.Key(e.Key)).AlignItems(ui.Center).Gap(t.Space(3)).Padding(t.Space(2), 0).Children(func() {
-		keyColumn(ui.Row(c)).Children(func() {
-			// The tooltip shows the whole key, which the column may cut short.
-			if copyable(c, "key", "Copy "+e.Key, e.Key+"\nClick to copy", func() {
-				ui.Text(c, e.Key).Font("monospace").Bold().SingleLine().MinWidth(0)
-			}).Clicked() {
-				mygo.Clipboard.WriteText(e.Key)
-				v.toast = "Copied the key " + e.Key
+	// A disabled env is dimmed, as commands go without it.
+	textColor := t.Text
+	if e.Disabled {
+		textColor = t.TextMuted
+	}
+	ui.Column(c.Key(e.Key)).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(t.Space(3)).Padding(t.Space(2), 0).Children(func() {
+			keyColumn(ui.Row(c)).Children(func() {
+				// The tooltip shows the whole key, which the column may cut short.
+				if copyable(c, "key", "Copy "+e.Key, e.Key+"\nClick to copy", func() {
+					ui.Text(c, e.Key).Font("monospace").Bold().SingleLine().MinWidth(0).TextColor(textColor)
+				}).Clicked() {
+					mygo.Clipboard.WriteText(e.Key)
+					v.toast = "Copied the key " + e.Key
+				}
+			})
+			ui.Row(c).Grow(1).MinWidth(0).Children(func() {
+				if !shown {
+					ui.Text(c, "••••••••").TextColor(t.TextMuted).Padding(0, copyInset(c))
+					return
+				}
+				if copyable(c, "value", "Copy the value of "+e.Key, "Click to copy", func() {
+					ui.Text(c, value).Font("monospace").SingleLine().MinWidth(0).TextColor(textColor)
+				}).Clicked() {
+					a.copyValue(e.Key, value)
+				}
+			})
+			enabled := !e.Disabled
+			ui.Text(c, "Use").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
+			if toggle(c.Key("use"), &enabled).Label("Use " + e.Key + " in commands").Tooltip("Give it to commands run with this vault").Changed() {
+				a.report(a.vaults.SetDisabled(name, e.Key, !enabled))
+				a.refresh()
+			}
+			sensitive := e.Sensitive
+			ui.Text(c, "Mask").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
+			if toggle(c.Key("mask"), &sensitive).Label("Mask " + e.Key + " in output").Tooltip("Mask its value in commands' output").Changed() {
+				a.report(a.vaults.SetSensitive(name, e.Key, sensitive))
+				a.refresh()
+			}
+			if iconButton(c, "edit", editIcon, "Edit").Clicked() {
+				edit()
+			}
+			if iconButton(c, "delete", trashIcon, "Delete…").Clicked() {
+				v.deleteKey, v.deleting = e.Key, true
 			}
 		})
-		ui.Row(c).Grow(1).MinWidth(0).Children(func() {
-			if !shown {
-				ui.Text(c, "••••••••").TextColor(t.TextMuted).Padding(0, copyInset(c))
-				return
-			}
-			if copyable(c, "value", "Copy the value of "+e.Key, "Click to copy", func() {
-				ui.Text(c, value).Font("monospace").SingleLine().MinWidth(0)
-			}).Clicked() {
-				a.copyValue(e.Key, value)
-			}
-		})
+		// Under the row, which has no room for it in a narrow window.
 		if shown && e.Sensitive && len(value) < 4 {
-			ui.Text(c, "Short: masks may hit other output").FontSize(t.FontSize - 2).TextColor(t.Warning)
-		}
-		sensitive := e.Sensitive
-		ui.Text(c, "Mask").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
-		if toggle(c.Key("mask"), &sensitive).Label("Mask in output").Tooltip("Mask its value in commands' output").Changed() {
-			a.report(a.vaults.SetSensitive(name, e.Key, sensitive))
-			a.refresh()
-		}
-		if iconButton(c, "edit", editIcon, "Edit").Clicked() {
-			edit()
-		}
-		if iconButton(c, "delete", trashIcon, "Delete…").Clicked() {
-			v.deleteKey, v.deleting = e.Key, true
+			ui.Text(c, "Short: masks may hit other output").FontSize(t.FontSize-2).TextColor(t.Warning).Padding(0, 0, t.Space(2), copyInset(c))
 		}
 	})
 }
@@ -469,7 +483,7 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 // keyColumn sizes the keys' column of the env list, in a row and in the
 // form alike, so that they line up: a share of the row, so that a wider
 // window shows more of a long key.
-func keyColumn(e ui.Element) ui.Element { return e.WidthPercent(45).MinWidth(220).Shrink(0) }
+func keyColumn(e ui.Element) ui.Element { return e.WidthPercent(35).MinWidth(160).Shrink(0) }
 
 // envForm is a row of the env list the user types in: a new env, or the
 // env from while editing, whose key and value may change.
