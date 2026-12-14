@@ -115,13 +115,19 @@ func runCommand(args []string) int {
 	return code
 }
 
-// setEnv sets key in env, replacing what it held.
-// runEnv lays the vault's secrets over env, but for those disabled, and
-// returns the masks of those sensitive, disabled or not.
+// runEnv merges the vault's secrets with env (vault > caller > attached .env
+// defaults), leaving out disabled envs, and returns the masks of those
+// sensitive, disabled or not.
 func runEnv(env []string, name string, secrets []vault.Secret) ([]string, []redact.Secret) {
 	var masks []redact.Secret
 	for _, s := range secrets {
-		if !s.Disabled {
+		switch {
+		case s.Disabled:
+		case s.Default:
+			if !hasEnv(env, s.Key) {
+				env = append(env, s.Key+"="+string(s.Value))
+			}
+		default:
 			env = setEnv(env, s.Key, string(s.Value))
 		}
 		if s.Sensitive {
@@ -131,6 +137,17 @@ func runEnv(env []string, name string, secrets []vault.Secret) ([]string, []reda
 	return env, masks
 }
 
+func hasEnv(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// setEnv sets key in env, replacing what it held.
 func setEnv(env []string, key, value string) []string {
 	prefix := key + "="
 	out := env[:0]

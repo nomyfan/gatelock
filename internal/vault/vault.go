@@ -96,7 +96,10 @@ type Vault struct {
 	// Remote is whether commands may be approved away from the Mac, as
 	// well as at it. It takes effect only with the Keychain.
 	Remote bool
-	Envs   []Env
+	// EnvFile is an optional plain-text .env file merged as defaults before
+	// the vault's own secrets when running commands.
+	EnvFile string
+	Envs    []Env
 	// Unlocked is whether a Resolve needs no authorization, until Expires
 	// if that is set.
 	Unlocked bool
@@ -120,6 +123,9 @@ type Secret struct {
 	// Disabled is whether commands go without it, as Env.Disabled; one
 	// still masked is handed out to commands only to mask it.
 	Disabled bool
+	// Default is whether the value came from the vault's attached .env
+	// file, set only when the caller's environment does not already set it.
+	Default bool
 }
 
 // Prompt is what the user is asked to approve.
@@ -192,8 +198,9 @@ type meta struct {
 	Policy    metaPolicy `json:"policy"`
 	Keychain  bool       `json:"keychain"`
 	// Remote is left out while off, as in the metas written before it.
-	Remote bool      `json:"remote,omitempty"`
-	Envs   []metaEnv `json:"envs"`
+	Remote  bool      `json:"remote,omitempty"`
+	EnvFile string    `json:"env_file,omitempty"`
+	Envs    []metaEnv `json:"envs"`
 }
 
 type metaPolicy struct {
@@ -280,6 +287,7 @@ func (sv *stored) vault() Vault {
 		Policy:   Policy{Mode: sv.meta.Policy.Mode, TTL: time.Duration(sv.meta.Policy.TTLSeconds) * time.Second},
 		Keychain: sv.meta.Keychain,
 		Remote:   sv.meta.Remote,
+		EnvFile:  sv.meta.EnvFile,
 	}
 	if sv.identity != nil && (sv.expires.IsZero() || time.Now().Before(sv.expires)) {
 		vault.Unlocked, vault.Expires = true, sv.expires
@@ -411,6 +419,50 @@ func (s *Store) SetRemote(name string, on bool) error {
 	})
 }
 
+// SetEnvFile attaches an external .env file to the vault, or clears it when
+// path is empty. A non-empty path must be absolute so commands in any
+// working directory or worktree resolve the same file.
+func (s *Store) SetEnvFile(name, path string) error {
+	if path != "" {
+		if !filepath.IsAbs(path) {
+			return errors.New("env file path must be absolute")
+		}
+		path = filepath.Clean(path)
+	}
+	return s.update(name, func(sv *stored) error {
+		sv.meta.EnvFile = path
+		return nil
+	})
+}
+
+// ReplaceEnvFile atomically updates the vault's attached .env file from
+// expected to next while holding the store lock. If the vault currently
+// points elsewhere, it leaves meta unchanged and reports changed=false.
+func (s *Store) ReplaceEnvFile(name, expected, next string) (bool, error) {
+	if next != "" {
+		if !filepath.IsAbs(next) {
+			return false, errors.New("env file path must be absolute")
+		}
+		next = filepath.Clean(next)
+	}
+	if expected != "" {
+		expected = filepath.Clean(expected)
+	}
+	changed := false
+	err := s.update(name, func(sv *stored) error {
+		if sv.meta.EnvFile != expected {
+			return nil
+		}
+		sv.meta.EnvFile = next
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
 // SetEnv sets the value of key in the vault, which need not be
 // unlocked. A new key is sensitive.
 func (s *Store) SetEnv(name, key string, value []byte) error {
@@ -535,17 +587,26 @@ func (s *Store) Import(name string, dotenv []byte) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ImportValues(name, values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// ImportValues sets each key-value pair in the vault, replacing existing
+// values of the same keys. Nothing is set if any key is invalid.
+func (s *Store) ImportValues(name string, values map[string]string) error {
 	for key := range values {
 		if !keyPattern.MatchString(key) {
-			return nil, fmt.Errorf("%w: %s", ErrInvalidKey, key)
+			return fmt.Errorf("%w: %s", ErrInvalidKey, key)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if err := s.SetEnv(name, key, []byte(values[key])); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return values, nil
+	return nil
 }
 
 // dotenvEscaper escapes a value within double quotes, as godotenv reads
@@ -592,9 +653,28 @@ func (s *Store) ResolveRemote(ctx context.Context, name, reason string, command 
 
 // resolve resolves the vault p names, asking with p if need be; p.Remote
 // asks for it to be set, if the vault allows it. command leaves out the
-// envs a command has no use for: those disabled and not masked.
+// envs a command has no use for: those disabled and not masked, and merges
+// the vault's attached .env file as defaults.
 func (s *Store) resolve(ctx context.Context, p Prompt, command bool) ([]Secret, error) {
 	name := p.Vault
+	var envFile string
+	var defaults map[string]string
+	if command {
+		s.mu.Lock()
+		sv, ok := s.vaults[name]
+		if !ok {
+			s.mu.Unlock()
+			return nil, ErrNotFound
+		}
+		envFile = sv.meta.EnvFile
+		s.mu.Unlock()
+		if envFile != "" {
+			var err error
+			if defaults, err = ReadEnvFile(envFile); err != nil {
+				return nil, err
+			}
+		}
+	}
 	identity, err := s.unlock(ctx, p)
 	if err != nil {
 		return nil, err
@@ -606,6 +686,7 @@ func (s *Store) resolve(ctx context.Context, p Prompt, command bool) ([]Secret, 
 		return nil, ErrNotFound
 	}
 	envs := slices.Clone(sv.meta.Envs)
+	curEnvFile := sv.meta.EnvFile
 	if command {
 		envs = slices.DeleteFunc(envs, func(e metaEnv) bool { return e.Disabled && !e.Sensitive })
 	}
@@ -621,7 +702,17 @@ func (s *Store) resolve(ctx context.Context, p Prompt, command bool) ([]Secret, 
 	}
 	s.mu.Unlock()
 
+	if command && curEnvFile != envFile {
+		defaults = nil
+		if curEnvFile != "" {
+			if defaults, err = ReadEnvFile(curEnvFile); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	secrets := make([]Secret, len(envs))
+	active := make(map[string]bool, len(envs))
 	for i, e := range envs {
 		r, err := age.Decrypt(bytes.NewReader(data[i]), identity)
 		if err != nil {
@@ -632,6 +723,14 @@ func (s *Store) resolve(ctx context.Context, p Prompt, command bool) ([]Secret, 
 			return nil, fmt.Errorf("decrypt %s: %w", e.Key, err)
 		}
 		secrets[i] = Secret{Key: e.Key, Value: value, Sensitive: e.Sensitive, Disabled: e.Disabled}
+		if !e.Disabled {
+			active[e.Key] = true
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(defaults)) {
+		if !active[key] {
+			secrets = append(secrets, Secret{Key: key, Value: []byte(defaults[key]), Default: true})
+		}
 	}
 	return secrets, nil
 }
