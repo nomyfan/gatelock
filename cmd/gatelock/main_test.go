@@ -1213,23 +1213,71 @@ func TestReachCheckedOnPairing(t *testing.T) {
 	}
 }
 
-// An env's Use switch disables it, and enables it again.
-func TestDisableEnv(t *testing.T) {
+// An env's More menu toggles Use and Mask and offers Delete, with subtle
+// tags shown for non-default states; right-clicking the row opens the
+// same actions with Edit.
+func TestEnvRowMenu(t *testing.T) {
 	a := testApp(t)
 	a.view.page = pageVault("prod-api")
 	tt := ui.NewTester(a.mainView, 960, 640)
-	tt.Click("Use PORT in commands")
-	tt.Advance(time.Second)
+
+	// PORT is unmasked by default in testApp; STRIPE_KEY is masked.
+	if !tt.HasText("Unmasked") || tt.HasText("Off") {
+		t.Fatalf("initial tags: %q", tt.Texts())
+	}
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(tt.Menu(), ", "); got != "Use in commands, Mask in output, -, Delete…" {
+		t.Fatalf("more menu %q", got)
+	}
+	if err := tt.ChooseMenuItem("Use in commands"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	snapshot(t, tt, "env-disabled")
 	vt, _ := a.vaults.Vault("prod-api")
-	if !vt.Envs[0].Disabled || vt.Envs[1].Disabled {
-		t.Fatalf("envs %+v", vt.Envs)
+	if !vt.Envs[0].Disabled || vt.Envs[1].Disabled || !tt.HasText("Off") {
+		t.Fatalf("disabled: envs %+v, texts %q", vt.Envs, tt.Texts())
 	}
-	tt.Click("Use PORT in commands")
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Mask in output"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Frame()
 	vt, _ = a.vaults.Vault("prod-api")
-	if vt.Envs[0].Disabled {
-		t.Fatalf("envs %+v", vt.Envs)
+	if !vt.Envs[0].Sensitive || tt.HasText("Unmasked") {
+		t.Fatalf("masked: envs %+v, texts %q", vt.Envs, tt.Texts())
+	}
+
+	if err := tt.RightClick("Copy PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(tt.Menu(), ", "); got != "Edit, -, Use in commands, Mask in output, -, Delete…" {
+		t.Fatalf("context menu %q", got)
+	}
+	if err := tt.ChooseMenuItem("Use in commands"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	vt, _ = a.vaults.Vault("prod-api")
+	if vt.Envs[0].Disabled || tt.HasText("Off") {
+		t.Fatalf("re-enabled: envs %+v, texts %q", vt.Envs, tt.Texts())
+	}
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Delete…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.view.deleting || a.view.deleteKey != "PORT" {
+		t.Fatalf("deleting %v %q", a.view.deleting, a.view.deleteKey)
 	}
 }
 
@@ -1248,8 +1296,8 @@ func TestEnvRowFitsNarrowWindow(t *testing.T) {
 		t.Fatal("no warning for a short value")
 	}
 	value, _ := tt.Find("Copy the value of PORT")
-	del, _ := tt.Find("Delete…") // PORT's, the first
-	if value.W < 20 || del.W == 0 || del.X+del.W > 720 {
-		t.Fatalf("value %+v, delete %+v", value, del)
+	more, _ := tt.Find("More for PORT")
+	if value.W < 20 || more.W == 0 || more.X+more.W > 720 {
+		t.Fatalf("value %+v, more %+v", value, more)
 	}
 }

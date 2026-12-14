@@ -427,12 +427,34 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 		// The value shown, if it is, to edit rather than type anew.
 		v.form = envForm{open: true, from: e.Key, key: e.Key, value: value, was: value, mask: e.Sensitive}
 	}
+	envMenu := func(includeEdit bool) func(*ui.Menu) {
+		return func(m *ui.Menu) {
+			if includeEdit {
+				if m.Item("Edit").Chosen() {
+					edit()
+				}
+				m.Separator()
+			}
+			if m.Item("Use in commands").Checked(!e.Disabled).Chosen() {
+				a.report(a.vaults.SetDisabled(name, e.Key, !e.Disabled))
+				a.refresh()
+			}
+			if m.Item("Mask in output").Checked(e.Sensitive).Chosen() {
+				a.report(a.vaults.SetSensitive(name, e.Key, !e.Sensitive))
+				a.refresh()
+			}
+			m.Separator()
+			if m.Item("Delete…").Danger().Chosen() {
+				v.deleteKey, v.deleting = e.Key, true
+			}
+		}
+	}
 	// A disabled env is dimmed, as commands go without it.
 	textColor := t.Text
 	if e.Disabled {
 		textColor = t.TextMuted
 	}
-	ui.Column(c.Key(e.Key)).Children(func() {
+	ui.Column(c.Key(e.Key)).ContextMenu(envMenu(true)).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(t.Space(3)).Padding(t.Space(2), 0).Children(func() {
 			keyColumn(ui.Row(c)).Children(func() {
 				// The tooltip shows the whole key, which the column may cut short.
@@ -454,24 +476,27 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 					a.copyValue(e.Key, value)
 				}
 			})
-			enabled := !e.Disabled
-			ui.Text(c, "Use").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
-			if toggle(c.Key("use"), &enabled).Label("Use " + e.Key + " in commands").Tooltip("Give it to commands run with this vault").Changed() {
-				a.report(a.vaults.SetDisabled(name, e.Key, !enabled))
-				a.refresh()
+			tag := func(text, tip string) {
+				ui.Text(c, text).FontSize(t.FontSize-2).TextColor(t.TextMuted).
+					Padding(1, t.Space(2)).Background(t.Text.Alpha(0.06)).Radius(t.Space(1)).
+					Shrink(0).Tooltip(tip)
 			}
-			sensitive := e.Sensitive
-			ui.Text(c, "Mask").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
-			if toggle(c.Key("mask"), &sensitive).Label("Mask " + e.Key + " in output").Tooltip("Mask its value in commands' output").Changed() {
-				a.report(a.vaults.SetSensitive(name, e.Key, sensitive))
-				a.refresh()
+			if !e.Sensitive || e.Disabled {
+				ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1.5)).Shrink(0).Children(func() {
+					if !e.Sensitive {
+						tag("Unmasked", "Value is not masked in commands' output")
+					}
+					if e.Disabled {
+						tag("Off", "Not given to commands run with this vault")
+					}
+				})
 			}
-			if iconButton(c, "edit", editIcon, "Edit").Clicked() {
-				edit()
-			}
-			if iconButton(c, "delete", trashIcon, "Delete…").Clicked() {
-				v.deleteKey, v.deleting = e.Key, true
-			}
+			ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1)).Shrink(0).Children(func() {
+				if iconButton(c, "edit", editIcon, "Edit").Clicked() {
+					edit()
+				}
+				iconButton(c, "more", moreIcon, "More").Label("More for " + e.Key).Menu(envMenu(false))
+			})
 		})
 		// Under the row, which has no room for it in a narrow window.
 		if shown && e.Sensitive && len(value) < 4 {

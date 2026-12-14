@@ -89,6 +89,7 @@ var (
 	eyeIcon        = icon("eye")
 	eyeOffIcon     = icon("eye-off")
 	editIcon       = icon("edit")
+	moreIcon       = icon("more")
 	trashIcon      = icon("trash")
 	settingsIcon   = icon("settings")
 	copyIcon       = icon("copy")
