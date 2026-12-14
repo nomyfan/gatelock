@@ -139,7 +139,7 @@ func TestCreateSetResolveWithKeychain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Secret{{"PORT", []byte("5432"), false}, {"TOKEN", []byte("sk_live_123"), true}}
+	want := []Secret{{Key: "PORT", Value: []byte("5432")}, {Key: "TOKEN", Value: []byte("sk_live_123"), Sensitive: true}}
 	if len(secrets) != 2 || secrets[0].Key != want[0].Key || !bytes.Equal(secrets[1].Value, want[1].Value) || secrets[0].Sensitive || !secrets[1].Sensitive {
 		t.Fatalf("got %+v", secrets)
 	}
@@ -711,5 +711,269 @@ func TestRemoteLeftOutOfTheMetaWhileOff(t *testing.T) {
 	data, _ := os.ReadFile(metas[0])
 	if strings.Contains(string(data), "remote") {
 		t.Fatalf("meta has remote while off:\n%s", data)
+	}
+}
+
+// A disabled env is kept and shown in the app, but commands go without it,
+// across a reopen, until it is enabled again; while masked, it is handed
+// to them still, to mask, marked disabled.
+func TestDisabledEnv(t *testing.T) {
+	dir := t.TempDir()
+	kc := &fakeKeychain{items: map[string]string{}}
+	v, err := Open(dir, kc, &fakeAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Create("dev", []byte("pw"), true, Policy{Mode: Every}); err != nil {
+		t.Fatal(err)
+	}
+	v.SetEnv("dev", "TOKEN", []byte("tok"))
+	v.SetEnv("dev", "PORT", []byte("5432"))
+	if err := v.SetDisabled("dev", "TOKEN", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetDisabled("dev", "MISSING", true); err == nil {
+		t.Fatal("disabled an env the vault lacks")
+	}
+	v, err = Open(dir, kc, &fakeAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := func(secrets []Secret) (out []string) {
+		for _, s := range secrets {
+			out = append(out, s.Key)
+		}
+		return out
+	}
+	vt, _ := v.Vault("dev")
+	if len(vt.Envs) != 2 || vt.Envs[0].Disabled || !vt.Envs[1].Disabled {
+		t.Fatalf("envs %+v", vt.Envs)
+	}
+	secrets, err := v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" || secrets[0].Disabled || !secrets[1].Disabled {
+		t.Fatalf("command got %+v, %v", secrets, err)
+	}
+	v.SetSensitive("dev", "TOKEN", false)
+	secrets, err = v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT]" {
+		t.Fatalf("command got %v unmasked, %v", keys(secrets), err)
+	}
+	secrets, err = v.Resolve(context.Background(), "dev", "show")
+	if err != nil || fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" {
+		t.Fatalf("app got %v, %v", keys(secrets), err)
+	}
+	v.SetDisabled("dev", "TOKEN", false)
+	secrets, _ = v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if fmt.Sprint(keys(secrets)) != "[PORT TOKEN]" {
+		t.Fatalf("command got %v once enabled", keys(secrets))
+	}
+}
+
+func TestEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	kc := &fakeKeychain{items: map[string]string{}}
+	auth := &fakeAuth{}
+	v, err := Open(dir, kc, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Create("dev", []byte("pw"), true, Policy{Mode: Every}); err != nil {
+		t.Fatal(err)
+	}
+	v.SetEnv("dev", "API_KEY", []byte("real-secret"))
+	v.SetEnv("dev", "TOKEN", []byte("disabled-secret"))
+	v.SetDisabled("dev", "TOKEN", true)
+
+	if err := v.SetEnvFile("dev", "relative/.env"); err == nil {
+		t.Fatal("accepted relative env file path")
+	}
+
+	envPath := filepath.Join(t.TempDir(), "dev.env")
+	os.WriteFile(envPath, []byte("PORT=3000\nAPI_KEY=placeholder\nTOKEN=fallback\n"), 0o600)
+	if err := v.SetEnvFile("dev", envPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisted across reopen.
+	v, err = Open(dir, kc, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vt, _ := v.Vault("dev"); vt.EnvFile != envPath {
+		t.Fatalf("env file %q, want %q", vt.EnvFile, envPath)
+	}
+
+	// Resolve (for app pages) returns only the vault's own encrypted envs.
+	appSecrets, err := v.Resolve(context.Background(), "dev", "show")
+	if err != nil || len(appSecrets) != 2 {
+		t.Fatalf("app resolve: %+v, %v", appSecrets, err)
+	}
+
+	// ResolveRemote merges .env defaults, letting active vault secrets win
+	// while keeping disabled vault secrets for masking.
+	cmdSecrets, err := v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range cmdSecrets {
+		got = append(got, fmt.Sprintf("%s=%s(sens=%v,dis=%v,def=%v)", s.Key, s.Value, s.Sensitive, s.Disabled, s.Default))
+	}
+	want := strings.Join([]string{
+		"API_KEY=real-secret(sens=true,dis=false,def=false)",
+		"TOKEN=disabled-secret(sens=true,dis=true,def=false)",
+		"PORT=3000(sens=false,dis=false,def=true)",
+		"TOKEN=fallback(sens=false,dis=false,def=true)",
+	}, "\n")
+	if strings.Join(got, "\n") != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), want)
+	}
+
+	// Missing env file fails before asking the user to authorize.
+	os.Remove(envPath)
+	asksBefore := auth.confirms.Load()
+	if _, err := v.ResolveRemote(context.Background(), "dev", "run make", [2]int{4, 8}); err == nil {
+		t.Fatal("resolved with missing env file")
+	}
+	if auth.confirms.Load() != asksBefore {
+		t.Fatalf("asked user %d times despite missing env file", auth.confirms.Load()-asksBefore)
+	}
+
+	// Trailing spaces in filenames are preserved verbatim, and ReplaceEnvFile
+	// only updates when the expected path matches.
+	spacedPath := filepath.Join(t.TempDir(), "dev.env ")
+	os.WriteFile(spacedPath, []byte("PORT=3000\n"), 0o600)
+	if err := v.SetEnvFile("dev", spacedPath); err != nil {
+		t.Fatal(err)
+	}
+	if vt, _ := v.Vault("dev"); vt.EnvFile != spacedPath {
+		t.Fatalf("spaced env file %q, want %q", vt.EnvFile, spacedPath)
+	}
+	if changed, err := v.ReplaceEnvFile("dev", envPath, ""); err != nil || changed {
+		t.Fatalf("ReplaceEnvFile with wrong expected: changed=%v err=%v", changed, err)
+	}
+	if changed, err := v.ReplaceEnvFile("dev", spacedPath, ""); err != nil || !changed {
+		t.Fatalf("ReplaceEnvFile with matching expected: changed=%v err=%v", changed, err)
+	}
+
+	// Clearing env_file omits it from meta.json.
+	if err := v.SetEnvFile("dev", ""); err != nil {
+		t.Fatal(err)
+	}
+	metas, _ := filepath.Glob(filepath.Join(dir, "*", "meta.json"))
+	data, _ := os.ReadFile(metas[0])
+	if strings.Contains(string(data), "env_file") {
+		t.Fatalf("meta has env_file after clearing:\n%s", data)
+	}
+}
+
+func TestParseAndStripDotenv(t *testing.T) {
+	raw := strings.Join([]string{
+		"# Project config",
+		"PORT=3000",
+		"LANGFUSE_HOST=https://cloud.langfuse.com",
+		"",
+		"# Secrets",
+		"OPENAI_API_KEY=sk-123",
+		`export DATABASE_URL="postgres://u:p@localhost:5432/db"`,
+		"PRIVATE_KEY=\"-----BEGIN KEY-----",
+		"line2 with \\\"quote\\\"",
+		"-----END KEY-----\"",
+		"SINGLE='multi",
+		"line'",
+		"LOG_LEVEL=debug",
+		"",
+	}, "\n")
+
+	entries, err := ParseDotenv([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, e := range entries {
+		keys = append(keys, e.Key)
+	}
+	if got := strings.Join(keys, ","); got != "PORT,LANGFUSE_HOST,OPENAI_API_KEY,DATABASE_URL,PRIVATE_KEY,SINGLE,LOG_LEVEL" {
+		t.Fatalf("order %q", got)
+	}
+
+	var likely []string
+	for _, e := range entries {
+		if LikelySecret(e.Key, e.Value) {
+			likely = append(likely, e.Key)
+		}
+	}
+	if got := strings.Join(likely, ","); got != "OPENAI_API_KEY,DATABASE_URL,PRIVATE_KEY" {
+		t.Fatalf("likely secrets %q", got)
+	}
+
+	stripped, err := StripDotenvKeys([]byte(raw), map[string]bool{
+		"OPENAI_API_KEY": true,
+		"DATABASE_URL":   true,
+		"PRIVATE_KEY":    true,
+		"SINGLE":         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		"# Project config",
+		"PORT=3000",
+		"LANGFUSE_HOST=https://cloud.langfuse.com",
+		"",
+		"# Secrets",
+		"LOG_LEVEL=debug",
+		"",
+	}, "\n")
+	if string(stripped) != want {
+		t.Fatalf("stripped:\n%q\nwant:\n%q", stripped, want)
+	}
+
+	// Single-quoted multiline value with an escaped quote strips cleanly.
+	singleEsc := "PORT=3000\nSECRET='line1\\'\nline2'\nLOG=info\n"
+	gotSingle, err := StripDotenvKeys([]byte(singleEsc), map[string]bool{"SECRET": true})
+	if err != nil || string(gotSingle) != "PORT=3000\nLOG=info\n" {
+		t.Fatalf("single escaped strip: %q, %v", gotSingle, err)
+	}
+
+	// Double-backslash before a quote: godotenv v1.5.1 checks only the single
+	// byte before the quote and absorbs the second line into TOKEN. Stripping
+	// TOKEN must drop both lines so no secret tail remains as a comment.
+	doubleSlash := "TOKEN=\"abc\\\\\"\n# secret-tail\"\nPORT=1\n"
+	gotDouble, err := StripDotenvKeys([]byte(doubleSlash), map[string]bool{"TOKEN": true})
+	if err != nil || string(gotDouble) != "PORT=1\n" {
+		t.Fatalf("double backslash strip: %q, %v", gotDouble, err)
+	}
+
+	// Shared line (A="x" B=y) refuses to strip so B is not silently dropped.
+	if _, err := StripDotenvKeys([]byte("A=\"x\" B=y\n"), map[string]bool{"A": true}); !errors.Is(err, ErrCannotStrip) {
+		t.Fatalf("shared line: got %v, want ErrCannotStrip", err)
+	}
+
+	// Multiline second assignment starting after a closing quote on the same
+	// line must refuse to strip rather than leaving the second line as a comment.
+	trailingMulti := "SECRET=\"x\" TOKEN=\"head\n# secret-tail\"\nPORT=1\n"
+	if _, err := StripDotenvKeys([]byte(trailingMulti), map[string]bool{"SECRET": true, "TOKEN": true}); !errors.Is(err, ErrCannotStrip) {
+		t.Fatalf("trailing multiline assignment: got %v, want ErrCannotStrip", err)
+	}
+
+	// Variable expansion depending on a removed key refuses to strip so the
+	// remaining entry does not silently expand to empty on next load.
+	if _, err := StripDotenvKeys([]byte("TOKEN=abc\nHEADER=\"Bearer ${TOKEN}\"\n"), map[string]bool{"TOKEN": true}); !errors.Is(err, ErrCannotStrip) {
+		t.Fatalf("expansion dependency: got %v, want ErrCannotStrip", err)
+	}
+}
+
+// Parse errors from .env files never echo raw file contents (which could
+// contain secrets).
+func TestDotenvErrorsNeverLeakContent(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "bad.env")
+	os.WriteFile(badPath, []byte("API_KEY=\"SUPER_SECRET_VALUE_999\n"), 0o600)
+	_, err := ReadEnvFile(badPath)
+	if !errors.Is(err, ErrInvalidDotenv) || strings.Contains(err.Error(), "SUPER_SECRET_VALUE_999") {
+		t.Fatalf("unterminated quote error leaked or wrong: %v", err)
+	}
+	if _, err := ParseDotenv([]byte("BAD!KEY=SUPER_SECRET_VALUE_999\n")); err == nil || strings.Contains(err.Error(), "SUPER_SECRET_VALUE_999") {
+		t.Fatalf("invalid key error leaked or nil: %v", err)
 	}
 }

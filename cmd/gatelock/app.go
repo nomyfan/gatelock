@@ -122,6 +122,9 @@ func (a *app) openWindow() {
 		a.win.OnClose(func(*mygo.CloseEvent) {
 			a.win = nil
 			a.view.entered = ""
+			a.view.importGen++
+			a.view.importing = importForm{}
+			a.clearAskRemove()
 			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 		})
 	}

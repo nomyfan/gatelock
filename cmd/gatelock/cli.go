@@ -12,6 +12,7 @@ import (
 	"gatelock/internal/ipc"
 	"gatelock/internal/launch"
 	"gatelock/internal/redact"
+	"gatelock/internal/vault"
 )
 
 // Exit codes of `gatelock run` for its own failures, as env(1) and the
@@ -81,14 +82,7 @@ func runCommand(args []string) int {
 		return fail(err)
 	}
 
-	env := os.Environ()
-	var masks []redact.Secret
-	for _, s := range secrets {
-		env = setEnv(env, s.Key, string(s.Value))
-		if s.Sensitive {
-			masks = append(masks, redact.Secret{Label: name + "/" + s.Key, Value: s.Value})
-		}
-	}
+	env, masks := runEnv(os.Environ(), name, secrets)
 	var record io.Writer = session
 	if noRecordOutput {
 		record = nil
@@ -119,6 +113,38 @@ func runCommand(args []string) int {
 		return fail(errors.New("lost the connection to Gatelock, so the command was stopped"))
 	}
 	return code
+}
+
+// runEnv merges the vault's secrets with env (vault > caller > attached .env
+// defaults), leaving out disabled envs, and returns the masks of those
+// sensitive, disabled or not.
+func runEnv(env []string, name string, secrets []vault.Secret) ([]string, []redact.Secret) {
+	var masks []redact.Secret
+	for _, s := range secrets {
+		switch {
+		case s.Disabled:
+		case s.Default:
+			if !hasEnv(env, s.Key) {
+				env = append(env, s.Key+"="+string(s.Value))
+			}
+		default:
+			env = setEnv(env, s.Key, string(s.Value))
+		}
+		if s.Sensitive {
+			masks = append(masks, redact.Secret{Label: name + "/" + s.Key, Value: s.Value})
+		}
+	}
+	return env, masks
+}
+
+func hasEnv(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // setEnv sets key in env, replacing what it held.

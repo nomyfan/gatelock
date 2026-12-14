@@ -175,6 +175,34 @@ func waitFor(t *testing.T, h *history.Store, status history.Status) history.Acti
 	return history.Activity{}
 }
 
+// A disabled env reaches the CLI, marked so, only if it is to be masked.
+func TestRunDisabledEnv(t *testing.T) {
+	a := startApp(t, &auth{})
+	for _, err := range []error{
+		a.vaults.SetEnv("prod", "PORT", []byte("5432")),
+		a.vaults.SetSensitive("prod", "PORT", false),
+		a.vaults.SetDisabled("prod", "PORT", true),
+		a.vaults.SetDisabled("prod", "TOKEN", true),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	nc, err := Dial(a.socket, noStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	s, secrets, err := Run(nc, RunRequest{Vault: "prod", Argv: []string{"true"}, Cwd: a.cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Exit(0)
+	if len(secrets) != 1 || secrets[0].Key != "TOKEN" || !secrets[0].Disabled || !secrets[0].Sensitive || string(secrets[0].Value) != "sk_live_123" {
+		t.Fatalf("secrets %+v", secrets)
+	}
+}
+
 func TestRun(t *testing.T) {
 	a := startApp(t, &auth{})
 	code, stdout, err := runCLI(t, a, "/bin/sh", "-c", `echo "token=$TOKEN"; exit 4`)

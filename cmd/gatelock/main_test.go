@@ -251,6 +251,23 @@ func TestSetEnvReplacesInEnviron(t *testing.T) {
 	}
 }
 
+// A disabled env stays out of the command's env, but is masked if it is
+// sensitive.
+func TestRunEnvLeavesOutDisabled(t *testing.T) {
+	env, masks := runEnv([]string{"PATH=/bin", "TOKEN=caller"}, "prod", []vault.Secret{
+		{Key: "PORT", Value: []byte("5432")},
+		{Key: "SECRET", Value: []byte("s3"), Sensitive: true},
+		{Key: "TOKEN", Value: []byte("tok"), Sensitive: true, Disabled: true},
+	})
+	if strings.Join(env, " ") != "PATH=/bin TOKEN=caller PORT=5432 SECRET=s3" {
+		t.Fatalf("env %v", env)
+	}
+	if len(masks) != 2 || masks[0].Label != "prod/SECRET" || string(masks[0].Value) != "s3" ||
+		masks[1].Label != "prod/TOKEN" || string(masks[1].Value) != "tok" {
+		t.Fatalf("masks %+v", masks)
+	}
+}
+
 // An activity found lost on opening has no end, so no time it took.
 func TestWhenLostWithoutEnd(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
@@ -1194,4 +1211,364 @@ func TestReachCheckedOnPairing(t *testing.T) {
 	if !tt.HasText("Checking that Telegram can be reached") {
 		t.Fatalf("%q", tt.Texts())
 	}
+}
+
+// An env's More menu toggles Use and Mask and offers Delete, with subtle
+// tags shown for non-default states; right-clicking the row opens the
+// same actions with Edit.
+func TestEnvRowMenu(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	tt := ui.NewTester(a.mainView, 960, 640)
+
+	// PORT is unmasked by default in testApp; STRIPE_KEY is masked.
+	if !tt.HasText("Unmasked") || tt.HasText("Off") {
+		t.Fatalf("initial tags: %q", tt.Texts())
+	}
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(tt.Menu(), ", "); got != "Use in commands, Mask in output, -, Delete…" {
+		t.Fatalf("more menu %q", got)
+	}
+	if err := tt.ChooseMenuItem("Use in commands"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	snapshot(t, tt, "env-disabled")
+	vt, _ := a.vaults.Vault("prod-api")
+	if !vt.Envs[0].Disabled || vt.Envs[1].Disabled || !tt.HasText("Off") {
+		t.Fatalf("disabled: envs %+v, texts %q", vt.Envs, tt.Texts())
+	}
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Mask in output"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	vt, _ = a.vaults.Vault("prod-api")
+	if !vt.Envs[0].Sensitive || tt.HasText("Unmasked") {
+		t.Fatalf("masked: envs %+v, texts %q", vt.Envs, tt.Texts())
+	}
+
+	if err := tt.RightClick("Copy PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(tt.Menu(), ", "); got != "Edit, -, Use in commands, Mask in output, -, Delete…" {
+		t.Fatalf("context menu %q", got)
+	}
+	if err := tt.ChooseMenuItem("Use in commands"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	vt, _ = a.vaults.Vault("prod-api")
+	if vt.Envs[0].Disabled || tt.HasText("Off") {
+		t.Fatalf("re-enabled: envs %+v, texts %q", vt.Envs, tt.Texts())
+	}
+
+	if err := tt.Click("More for PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Delete…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.view.deleting || a.view.deleteKey != "PORT" {
+		t.Fatalf("deleting %v %q", a.view.deleting, a.view.deleteKey)
+	}
+}
+
+// At the window's least width, with the sidebar shown, a row leaves its
+// value room and keeps its buttons in sight, the short value's warning
+// and all.
+func TestEnvRowFitsNarrowWindow(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	a.vaults.SetSensitive("prod-api", "PORT", true)
+	a.refresh()
+	a.view.revealedVault, a.view.revealed = "prod-api", map[string]string{"PORT": "54", "STRIPE_KEY": "sk_live_1"}
+	tt := ui.NewTester(a.mainView, 720, 480)
+	snapshot(t, tt, "env-narrow")
+	if !tt.HasText("Short: masks may hit other output") {
+		t.Fatal("no warning for a short value")
+	}
+	value, _ := tt.Find("Copy the value of PORT")
+	more, _ := tt.Find("More for PORT")
+	if value.W < 20 || more.W == 0 || more.X+more.W > 720 {
+		t.Fatalf("value %+v, more %+v", value, more)
+	}
+}
+
+// Precedence is vault > caller shell > attached .env file defaults; a
+// disabled vault secret is still masked while letting caller or default stay.
+func TestRunEnvDefaultPrecedence(t *testing.T) {
+	env, masks := runEnv(
+		[]string{"PATH=/bin", "PORT=3001", "API_KEY=shell", "DISABLED_KEY=caller"},
+		"prod",
+		[]vault.Secret{
+			{Key: "API_KEY", Value: []byte("vault-secret"), Sensitive: true},
+			{Key: "DISABLED_KEY", Value: []byte("vault-disabled"), Sensitive: true, Disabled: true},
+			{Key: "DISABLED_DEF", Value: []byte("vault-disabled-2"), Sensitive: true, Disabled: true},
+			{Key: "PORT", Value: []byte("3000"), Default: true},
+			{Key: "LOG_LEVEL", Value: []byte("debug"), Default: true},
+			{Key: "DISABLED_KEY", Value: []byte("envfile"), Default: true},
+			{Key: "DISABLED_DEF", Value: []byte("envfile-2"), Default: true},
+		},
+	)
+	got := strings.Join(env, " ")
+	want := "PATH=/bin PORT=3001 DISABLED_KEY=caller API_KEY=vault-secret LOG_LEVEL=debug DISABLED_DEF=envfile-2"
+	if got != want {
+		t.Fatalf("env:\n%s\nwant:\n%s", got, want)
+	}
+	if len(masks) != 3 {
+		t.Fatalf("masks %+v", masks)
+	}
+}
+
+func TestEnvFileUI(t *testing.T) {
+	a := testApp(t)
+	envPath := filepath.Join(t.TempDir(), "prod.env")
+	os.WriteFile(envPath, []byte("PORT=3000\nLOG_LEVEL=debug\nAPP_NAME=demo\n"), 0o600)
+	if err := a.vaults.SetEnvFile("prod-api", envPath); err != nil {
+		t.Fatal(err)
+	}
+	a.refresh()
+	a.view.page = pageVault("prod-api")
+	tt := ui.NewTester(a.mainView, 960, 640)
+	if !tt.HasText("3 vars loaded as defaults before this vault · 1 overridden by vault") {
+		t.Fatalf("vault bar: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("Copy Path"); !ok {
+		t.Fatalf("Copy Path not shown: %q", tt.Texts())
+	}
+	snapshot(t, tt, "vault-envfile")
+
+	// Env file options menu offers Finder, Copy Path, Change File, Detach.
+	if err := tt.Click("Env file options"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(tt.Menu(), ", "); got != "Show in Finder, Copy Path, -, Change File…, Detach" {
+		t.Fatalf("env file menu %q", got)
+	}
+	if err := tt.ChooseMenuItem("Detach"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if vt, _ := a.vaults.Vault("prod-api"); vt.EnvFile != "" {
+		t.Fatalf("env file not detached: %q", vt.EnvFile)
+	}
+
+	// Re-attach and verify Settings dialog & Clear.
+	a.vaults.SetEnvFile("prod-api", envPath)
+	a.refresh()
+	tt.Frame()
+	if err := tt.Click("Settings…"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot(t, tt, "settings-envfile")
+	if err := tt.Click("Clear"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if vt, _ := a.vaults.Vault("prod-api"); vt.EnvFile != "" {
+		t.Fatalf("env file not cleared: %q", vt.EnvFile)
+	}
+
+	// Re-attach and delete the file to verify error state.
+	a.vaults.SetEnvFile("prod-api", envPath)
+	os.Remove(envPath)
+	a.refresh()
+	tt.Click("Done")
+	tt.Frame()
+	if !tt.HasText("File not found") {
+		t.Fatalf("missing file not shown: %q", tt.Texts())
+	}
+}
+
+func TestSelectiveImportDialog(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	envPath := filepath.Join(t.TempDir(), ".env")
+	raw := "# Config\nLOG_LEVEL=info\nPORT=3000\nOPENAI_API_KEY=sk-test-1\nDATABASE_URL=postgres://u:p@localhost/db\n"
+	os.WriteFile(envPath, []byte(raw), 0o600)
+	snap, info, err := readFileSnapshot(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := vault.ParseDotenv(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.openImport("prod-api", envPath, snap, info, entries)
+	tt := ui.NewTester(a.mainView, 960, 640)
+	if !tt.HasText("Import into prod-api") || !tt.HasText("2 of 4 selected") || !tt.HasText("Remove imported keys from this .env file") {
+		t.Fatalf("import dialog: %q", tt.Texts())
+	}
+	snapshot(t, tt, "import-selective")
+
+	// Quick-select toggles work.
+	if err := tt.Click("All"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("4 of 4 selected") || tt.HasText("Remove imported keys from this .env file") {
+		t.Fatalf("all selected: %q", tt.Texts())
+	}
+	if err := tt.Click("Likely secrets"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("2 of 4 selected") {
+		t.Fatalf("likely secrets: %q", tt.Texts())
+	}
+
+	// Partial import strips imported secrets from .env and attaches it.
+	if err := tt.Click("Import 2"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.view.importing.open || a.view.askRemove {
+		t.Fatalf("dialogs left open: importing=%v askRemove=%v", a.view.importing.open, a.view.askRemove)
+	}
+	vt, _ := a.vaults.Vault("prod-api")
+	if vt.EnvFile != envPath {
+		t.Fatalf("env file %q, want %q", vt.EnvFile, envPath)
+	}
+	var keys []string
+	for _, e := range vt.Envs {
+		keys = append(keys, e.Key)
+	}
+	if got := strings.Join(keys, ","); got != "DATABASE_URL,OPENAI_API_KEY,PORT,STRIPE_KEY" {
+		t.Fatalf("vault envs %q", got)
+	}
+	after, _ := os.ReadFile(envPath)
+	if string(after) != "# Config\nLOG_LEVEL=info\nPORT=3000\n" {
+		t.Fatalf("stripped .env:\n%q", after)
+	}
+	if !tt.HasText("2 vars loaded as defaults before this vault · 1 overridden by vault") {
+		t.Fatalf("vault bar after import: %q", tt.Texts())
+	}
+}
+
+// If the .env file changes while the import dialog is open, stripping refuses
+// to overwrite the newer file on disk; cancelling clears cached plaintext.
+func TestImportProtectsConcurrentEditAndClearsPlaintext(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	envPath := filepath.Join(t.TempDir(), ".env")
+	orig := "LOG_LEVEL=info\nAPI_KEY=sk-1\n"
+	os.WriteFile(envPath, []byte(orig), 0o600)
+	snap, info, err := readFileSnapshot(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := vault.ParseDotenv(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel clears plaintext bytes from memory.
+	a.openImport("prod-api", envPath, snap, info, entries)
+	tt := ui.NewTester(a.mainView, 960, 640)
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.view.importing.raw != nil || a.view.importing.entries != nil {
+		t.Fatal("cancel left plaintext in importForm")
+	}
+
+	// Edit file while modal is open; partial import leaves file untouched.
+	a.openImport("prod-api", envPath, snap, info, entries)
+	tt.Frame()
+	edited := "LOG_LEVEL=debug\nEXTRA=1\nAPI_KEY=sk-1\n"
+	os.WriteFile(envPath, []byte(edited), 0o600)
+	if err := tt.Click("Import 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	got, _ := os.ReadFile(envPath)
+	if string(got) != edited {
+		t.Fatalf("concurrent edit clobbered: %q", got)
+	}
+	if vt, _ := a.vaults.Vault("prod-api"); vt.EnvFile != "" {
+		t.Fatalf("attached despite strip failure: %q", vt.EnvFile)
+	}
+}
+
+// Deleting an attached .env file after a full import detaches it from vaults
+// pointing to it.
+func TestFullImportDeleteDetachesEnvFile(t *testing.T) {
+	a := testApp(t)
+	a.view.page = pageVault("prod-api")
+	envPath := filepath.Join(t.TempDir(), ".env")
+	raw := "API_KEY=sk-1\n"
+	os.WriteFile(envPath, []byte(raw), 0o600)
+	a.vaults.SetEnvFile("prod-api", envPath)
+	a.refresh()
+	snap, info, err := readFileSnapshot(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := vault.ParseDotenv(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.openImport("prod-api", envPath, snap, info, entries)
+	tt := ui.NewTester(a.mainView, 960, 640)
+	if err := tt.Click("Import 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.view.askRemove || !tt.HasText("Attached as env file to: prod-api (will be detached).") {
+		t.Fatalf("askRemove=%v texts=%q", a.view.askRemove, tt.Texts())
+	}
+	if err := tt.Click("Delete"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, err := os.Stat(envPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file not deleted: %v", err)
+	}
+	if vt, _ := a.vaults.Vault("prod-api"); vt.EnvFile != "" {
+		t.Fatalf("env_file still dangling after delete: %q", vt.EnvFile)
+	}
+
+	// Missing snapshot refuses to delete a file.
+	other := filepath.Join(t.TempDir(), ".env")
+	os.WriteFile(other, []byte("NEW=1\n"), 0o600)
+	a.imported("prod-api", other, map[string]string{"NEW": "1"})
+	a.removeImportedFile()
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("deleted without snapshot: %v", err)
+	}
+
+	// Hard links stay independent while symlinks to the deleted file detach.
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "a.env")
+	hardLink := filepath.Join(dir, "hard.env")
+	symLink := filepath.Join(dir, "sym.env")
+	os.WriteFile(realFile, []byte("SECRET=1\n"), 0o600)
+	os.Link(realFile, hardLink)
+	os.Symlink(realFile, symLink)
+	a.vaults.Create("hard-vault", []byte("pw"), true, vault.Policy{Mode: vault.Session})
+	a.vaults.SetEnvFile("hard-vault", hardLink)
+	a.vaults.SetEnvFile("prod-api", symLink)
+	a.refresh()
+	refs := vaultsUsingEnvFile(a.vaults.Vaults(), realFile)
+	if strings.Join(refs, ",") != "prod-api" {
+		t.Fatalf("refs %v, want [prod-api]", refs)
+	}
+
+	// Escape cannot dismiss the import dialog while a commit is in flight.
+	a.openImport("prod-api", realFile, []byte("SECRET=1\n"), nil, []vault.DotenvEntry{{Key: "SECRET", Value: "1"}})
+	a.view.importBusy = true
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !a.view.importing.open || !a.view.importBusy {
+		t.Fatalf("dismissed while busy: open=%v busy=%v", a.view.importing.open, a.view.importBusy)
+	}
+	a.view.importBusy = false
 }

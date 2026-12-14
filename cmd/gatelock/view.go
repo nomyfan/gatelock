@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -64,10 +67,21 @@ type viewState struct {
 	// deleteKey is to be deleted once the user confirms, while deleting.
 	deleteKey string
 	deleting  bool
+	// envFile caches the status of the current vault's attached .env file.
+	envFile envFileState
+	// importing is the selective .env import dialog's state; importBusy and
+	// importGen live outside the form so dismissing or closing cannot allow
+	// concurrent commits or let an older completion touch a newer dialog.
+	importing  importForm
+	importBusy bool
+	importGen  int
 	// imported lists the keys of importedFrom, a .env file the user may
 	// remove now, while askRemove.
 	imported     []string
 	importedFrom string
+	importedRaw  []byte
+	importedInfo os.FileInfo
+	importedRefs []string
 	askRemove    bool
 
 	creating      bool
@@ -138,6 +152,14 @@ func (a *app) mainView(c *ui.Context) {
 		v.entered = v.page
 		if v.page == pageSetup {
 			a.checkReach()
+		} else if strings.HasPrefix(v.page, "vault/") {
+			name := strings.TrimPrefix(v.page, "vault/")
+			for _, vt := range v.vaults {
+				if vt.Name == name {
+					a.inspectEnvFile(vt.EnvFile)
+					break
+				}
+			}
 		}
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyB) {
@@ -318,6 +340,9 @@ func (a *app) vaultPage(c *ui.Context, name string) {
 	if v.revealedVault != name {
 		v.revealed, v.revealedVault = nil, name
 	}
+	if v.envFile.path != vt.EnvFile {
+		a.inspectEnvFile(vt.EnvFile)
+	}
 	keychain := "passphrase typed each time"
 	if vt.Keychain {
 		keychain = "passphrase in the Keychain"
@@ -376,6 +401,9 @@ func (a *app) vaultPage(c *ui.Context, name string) {
 			ui.Text(c, "Run a command with these env:").TextColor(t.TextMuted).FontSize(t.FontSize - 1)
 			ui.Text(c, "gatelock run "+name+" -- <command> [args...]").Font("monospace").Selectable().
 				Padding(t.Space(2), t.Space(3)).Background(t.Surface).Radius(t.Space(1.5))
+			if vt.EnvFile != "" {
+				a.envFileBar(c, vt)
+			}
 			card(c, func() {
 				adding := v.form.open && v.form.from == ""
 				if len(vt.Envs) == 0 && !adding {
@@ -427,41 +455,80 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 		// The value shown, if it is, to edit rather than type anew.
 		v.form = envForm{open: true, from: e.Key, key: e.Key, value: value, was: value, mask: e.Sensitive}
 	}
-	ui.Row(c.Key(e.Key)).AlignItems(ui.Center).Gap(t.Space(3)).Padding(t.Space(2), 0).Children(func() {
-		keyColumn(ui.Row(c)).Children(func() {
-			// The tooltip shows the whole key, which the column may cut short.
-			if copyable(c, "key", "Copy "+e.Key, e.Key+"\nClick to copy", func() {
-				ui.Text(c, e.Key).Font("monospace").Bold().SingleLine().MinWidth(0)
-			}).Clicked() {
-				mygo.Clipboard.WriteText(e.Key)
-				v.toast = "Copied the key " + e.Key
+	envMenu := func(includeEdit bool) func(*ui.Menu) {
+		return func(m *ui.Menu) {
+			if includeEdit {
+				if m.Item("Edit").Chosen() {
+					edit()
+				}
+				m.Separator()
 			}
+			if m.Item("Use in commands").Checked(!e.Disabled).Chosen() {
+				a.report(a.vaults.SetDisabled(name, e.Key, !e.Disabled))
+				a.refresh()
+			}
+			if m.Item("Mask in output").Checked(e.Sensitive).Chosen() {
+				a.report(a.vaults.SetSensitive(name, e.Key, !e.Sensitive))
+				a.refresh()
+			}
+			m.Separator()
+			if m.Item("Delete…").Danger().Chosen() {
+				v.deleteKey, v.deleting = e.Key, true
+			}
+		}
+	}
+	// A disabled env is dimmed, as commands go without it.
+	textColor := t.Text
+	if e.Disabled {
+		textColor = t.TextMuted
+	}
+	ui.Column(c.Key(e.Key)).ContextMenu(envMenu(true)).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(t.Space(3)).Padding(t.Space(2), 0).Children(func() {
+			keyColumn(ui.Row(c)).Children(func() {
+				// The tooltip shows the whole key, which the column may cut short.
+				if copyable(c, "key", "Copy "+e.Key, e.Key+"\nClick to copy", func() {
+					ui.Text(c, e.Key).Font("monospace").Bold().SingleLine().MinWidth(0).TextColor(textColor)
+				}).Clicked() {
+					mygo.Clipboard.WriteText(e.Key)
+					v.toast = "Copied the key " + e.Key
+				}
+			})
+			ui.Row(c).Grow(1).MinWidth(0).Children(func() {
+				if !shown {
+					ui.Text(c, "••••••••").TextColor(t.TextMuted).Padding(0, copyInset(c))
+					return
+				}
+				if copyable(c, "value", "Copy the value of "+e.Key, "Click to copy", func() {
+					ui.Text(c, value).Font("monospace").SingleLine().MinWidth(0).TextColor(textColor)
+				}).Clicked() {
+					a.copyValue(e.Key, value)
+				}
+			})
+			tag := func(text, tip string) {
+				ui.Text(c, text).FontSize(t.FontSize-2).TextColor(t.TextMuted).
+					Padding(1, t.Space(2)).Background(t.Text.Alpha(0.06)).Radius(t.Space(1)).
+					Shrink(0).Tooltip(tip)
+			}
+			if !e.Sensitive || e.Disabled {
+				ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1.5)).Shrink(0).Children(func() {
+					if !e.Sensitive {
+						tag("Unmasked", "Value is not masked in commands' output")
+					}
+					if e.Disabled {
+						tag("Off", "Not given to commands run with this vault")
+					}
+				})
+			}
+			ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1)).Shrink(0).Children(func() {
+				if iconButton(c, "edit", editIcon, "Edit").Clicked() {
+					edit()
+				}
+				iconButton(c, "more", moreIcon, "More").Label("More for " + e.Key).Menu(envMenu(false))
+			})
 		})
-		ui.Row(c).Grow(1).MinWidth(0).Children(func() {
-			if !shown {
-				ui.Text(c, "••••••••").TextColor(t.TextMuted).Padding(0, copyInset(c))
-				return
-			}
-			if copyable(c, "value", "Copy the value of "+e.Key, "Click to copy", func() {
-				ui.Text(c, value).Font("monospace").SingleLine().MinWidth(0)
-			}).Clicked() {
-				a.copyValue(e.Key, value)
-			}
-		})
+		// Under the row, which has no room for it in a narrow window.
 		if shown && e.Sensitive && len(value) < 4 {
-			ui.Text(c, "Short: masks may hit other output").FontSize(t.FontSize - 2).TextColor(t.Warning)
-		}
-		sensitive := e.Sensitive
-		ui.Text(c, "Mask").FontSize(t.FontSize - 1).TextColor(t.TextMuted)
-		if toggle(c.Key("mask"), &sensitive).Label("Mask in output").Tooltip("Mask its value in commands' output").Changed() {
-			a.report(a.vaults.SetSensitive(name, e.Key, sensitive))
-			a.refresh()
-		}
-		if iconButton(c, "edit", editIcon, "Edit").Clicked() {
-			edit()
-		}
-		if iconButton(c, "delete", trashIcon, "Delete…").Clicked() {
-			v.deleteKey, v.deleting = e.Key, true
+			ui.Text(c, "Short: masks may hit other output").FontSize(t.FontSize-2).TextColor(t.Warning).Padding(0, 0, t.Space(2), copyInset(c))
 		}
 	})
 }
@@ -469,7 +536,7 @@ func (a *app) envRow(c *ui.Context, name string, e vault.Env) {
 // keyColumn sizes the keys' column of the env list, in a row and in the
 // form alike, so that they line up: a share of the row, so that a wider
 // window shows more of a long key.
-func keyColumn(e ui.Element) ui.Element { return e.WidthPercent(45).MinWidth(220).Shrink(0) }
+func keyColumn(e ui.Element) ui.Element { return e.WidthPercent(35).MinWidth(160).Shrink(0) }
 
 // envForm is a row of the env list the user types in: a new env, or the
 // env from while editing, whose key and value may change.
@@ -591,23 +658,303 @@ func (a *app) envFormRow(c *ui.Context, name string) {
 	a.refresh()
 }
 
+func (a *app) clearAskRemove() {
+	v := &a.view
+	v.askRemove = false
+	v.imported = nil
+	v.importedFrom = ""
+	v.importedRaw = nil
+	v.importedInfo = nil
+	v.importedRefs = nil
+}
+
 func (a *app) envDialogs(c *ui.Context, name string) {
 	v := &a.view
+	a.importDialog(c)
 	if confirmDialog(c, &v.deleting, "Delete "+v.deleteKey+"?", "Its value is deleted from "+name+".", "Cancel", "Delete") {
 		a.report(a.vaults.DeleteEnv(name, v.deleteKey))
 		delete(v.revealed, v.deleteKey)
 		a.refresh()
 	}
 	// The question comes first, as a long list of keys scrolls.
-	message := fmt.Sprintf("Delete %s, so that the values are no longer in the clear?\n\nImported %s: %s.",
-		v.importedFrom, plural(len(v.imported), "env", "env"), strings.Join(v.imported, ", "))
-	if confirmDialog(c, &v.askRemove, "Delete the .env file?", message, "Keep It", "Delete") {
-		if err := os.Remove(v.importedFrom); err != nil {
-			v.toast = err.Error()
-		} else {
-			v.toast = "Deleted " + v.importedFrom
+	var message string
+	if v.askRemove {
+		message = fmt.Sprintf("Delete %s, so that the values are no longer in the clear?\n\nImported %s: %s.",
+			v.importedFrom, plural(len(v.imported), "env", "env"), strings.Join(v.imported, ", "))
+		if len(v.importedRefs) > 0 {
+			message += "\n\nAttached as env file to: " + strings.Join(v.importedRefs, ", ") + " (will be detached)."
 		}
 	}
+	wasAskRemove := v.askRemove
+	if confirmDialog(c, &v.askRemove, "Delete the .env file?", message, "Keep It", "Delete") {
+		a.removeImportedFile()
+	} else if wasAskRemove && !v.askRemove {
+		a.clearAskRemove()
+	}
+}
+
+// canonicalPath resolves symlinks when possible so symlinks to the same file
+// match, while distinct hard links stay independent.
+func canonicalPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(path)
+}
+
+type envFileRef struct {
+	name string
+	path string
+}
+
+func envFileRefs(vaults []vault.Vault, path string) []envFileRef {
+	if path == "" {
+		return nil
+	}
+	want := canonicalPath(path)
+	var refs []envFileRef
+	for _, vt := range vaults {
+		if vt.EnvFile != "" && canonicalPath(vt.EnvFile) == want {
+			refs = append(refs, envFileRef{name: vt.Name, path: vt.EnvFile})
+		}
+	}
+	return refs
+}
+
+func vaultsUsingEnvFile(vaults []vault.Vault, path string) []string {
+	refs := envFileRefs(vaults, path)
+	names := make([]string, len(refs))
+	for i, r := range refs {
+		names[i] = r.name
+	}
+	return names
+}
+
+func (a *app) removeImportedFile() {
+	v := &a.view
+	path, origRaw, origInfo := v.importedFrom, v.importedRaw, v.importedInfo
+	a.clearAskRemove()
+	if origInfo == nil {
+		v.toast = "Left " + shortPath(path) + " untouched: file snapshot unavailable"
+		return
+	}
+	winWasNil := a.win == nil
+	rollback := func(detached []envFileRef) string {
+		var failed []string
+		for _, d := range detached {
+			if _, err := a.vaults.ReplaceEnvFile(d.name, "", d.path); err != nil {
+				failed = append(failed, d.name)
+			}
+		}
+		if len(failed) > 0 {
+			return " (failed to restore env file on " + strings.Join(failed, ", ") + ")"
+		}
+		return ""
+	}
+	work := func() string {
+		// Verify before detaching so an already-modified file is untouched.
+		curRaw, curInfo, err := readFileSnapshot(path)
+		if err != nil || !os.SameFile(origInfo, curInfo) || !bytes.Equal(curRaw, origRaw) {
+			return "Left " + shortPath(path) + " untouched: the file changed since import"
+		}
+		// Detach each matching vault atomically under the store lock so a
+		// concurrent change to another env file is never overwritten.
+		refs := envFileRefs(a.vaults.Vaults(), path)
+		detached := make([]envFileRef, 0, len(refs))
+		for _, r := range refs {
+			changed, err := a.vaults.ReplaceEnvFile(r.name, r.path, "")
+			if err != nil {
+				return "Could not detach " + shortPath(path) + " from " + r.name + ": " + err.Error() + rollback(detached)
+			}
+			if changed {
+				detached = append(detached, r)
+			}
+		}
+		// Re-verify right before os.Remove to minimize the TOCTOU window.
+		curRaw, curInfo, err = readFileSnapshot(path)
+		if err != nil || !os.SameFile(origInfo, curInfo) || !bytes.Equal(curRaw, origRaw) {
+			return "Left " + shortPath(path) + " untouched: the file changed since import" + rollback(detached)
+		}
+		if err := os.Remove(path); err != nil {
+			return err.Error() + rollback(detached)
+		}
+		return "Deleted " + path
+	}
+	finish := func(toast string) {
+		if winWasNil || a.win != nil {
+			a.view.toast = toast
+		}
+		a.refresh()
+	}
+	if winWasNil {
+		finish(work())
+		return
+	}
+	go func() {
+		toast := work()
+		mygo.RunOnMain(func() { finish(toast) })
+	}()
+}
+
+// envFileState caches the result of inspecting a vault's attached .env file.
+type envFileState struct {
+	gen  int
+	path string
+	keys []string
+	err  string
+}
+
+func (a *app) envFileBar(c *ui.Context, vt vault.Vault) {
+	t := c.Theme()
+	s := &a.view.envFile
+	iconColor := t.TextMuted
+	if s.err != "" {
+		iconColor = t.Danger
+	}
+	copyPath := func() {
+		mygo.Clipboard.WriteText(vt.EnvFile)
+		a.view.toast = "Copied " + shortPath(vt.EnvFile)
+	}
+	fileMenu := func(m *ui.Menu) {
+		if s.err == "" {
+			if m.Item("Show in Finder").Chosen() {
+				go mygo.Shell.ShowItemInFolder(vt.EnvFile)
+			}
+		}
+		if m.Item("Copy Path").Chosen() {
+			copyPath()
+		}
+		m.Separator()
+		if m.Item("Change File…").Chosen() {
+			a.chooseEnvFile(vt.Name)
+		}
+		if m.Item("Detach").Chosen() {
+			a.report(a.vaults.SetEnvFile(vt.Name, ""))
+			a.refresh()
+		}
+	}
+	ui.Row(c.Key("envfile")).AlignItems(ui.Center).Gap(t.Space(2.5)).
+		Padding(t.Space(2), t.Space(3)).Border(1, t.Border).Radius(t.Space(2)).ContextMenu(fileMenu).Children(func() {
+		ui.Icon(c, fileIcon).Size(15, 15).TextColor(iconColor).Shrink(0)
+		ui.Column(c).Grow(1).MinWidth(0).Gap(t.Space(0.5)).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1.5)).MinWidth(0).Children(func() {
+				ui.Text(c, "Env file").FontSize(t.FontSize - 1).FontWeight(600).TextColor(t.TextMuted).Shrink(0)
+				if copyable(c, "path", "Copy env file path", vt.EnvFile+"\nClick to copy", func() {
+					ui.Text(c, shortPath(vt.EnvFile)).Font("monospace").FontSize(t.FontSize - 1).SingleLine().MinWidth(0)
+				}).Clicked() {
+					copyPath()
+				}
+			})
+			if s.err != "" {
+				ui.Text(c, s.err).FontSize(t.FontSize - 2).TextColor(t.Danger).SingleLine().MinWidth(0).Tooltip(s.err)
+			} else {
+				overridden := 0
+				for _, k := range s.keys {
+					for _, e := range vt.Envs {
+						if e.Key == k && !e.Disabled {
+							overridden++
+							break
+						}
+					}
+				}
+				summary := plural(len(s.keys), "var", "vars") + " loaded as defaults before this vault"
+				if overridden > 0 {
+					summary += fmt.Sprintf(" · %d overridden by vault", overridden)
+				}
+				ui.Text(c, summary).FontSize(t.FontSize - 2).TextColor(t.TextMuted).SingleLine().MinWidth(0)
+			}
+		})
+		ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1)).Shrink(0).Children(func() {
+			if s.err == "" {
+				if iconButton(c, "copy", copyIcon, "Copy Path").Clicked() {
+					copyPath()
+				}
+			} else {
+				if ui.Button(c, "Choose…").Clicked() {
+					a.chooseEnvFile(vt.Name)
+				}
+			}
+			iconButton(c, "more", moreIcon, "More").Label("Env file options").Menu(fileMenu)
+		})
+	})
+}
+
+func (a *app) inspectEnvFile(path string) {
+	s := &a.view.envFile
+	s.gen++
+	gen := s.gen
+	s.path, s.keys, s.err = path, nil, ""
+	if path == "" {
+		return
+	}
+	apply := func(values map[string]string, err error) {
+		if s.gen != gen {
+			return
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				s.err = "File not found"
+			} else {
+				s.err = err.Error()
+			}
+			return
+		}
+		s.keys = slices.Sorted(maps.Keys(values))
+	}
+	if a.win == nil {
+		values, err := vault.ReadEnvFile(path)
+		apply(values, err)
+		return
+	}
+	go func() {
+		values, err := vault.ReadEnvFile(path)
+		mygo.RunOnMain(func() {
+			apply(values, err)
+			if a.win != nil {
+				a.win.Invalidate()
+			}
+		})
+	}()
+}
+
+func (a *app) chooseEnvFile(name string) {
+	win := a.win
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:          win,
+			Title:           "Attach .env File",
+			Message:         "Choose a plain-text .env file to load as defaults before " + name + "'s secrets.",
+			ButtonLabel:     "Attach",
+			ShowHiddenFiles: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		path := paths[0]
+		err = a.vaults.SetEnvFile(name, path)
+		mygo.RunOnMain(func() {
+			if err != nil {
+				a.view.toast = err.Error()
+				return
+			}
+			a.inspectEnvFile(path)
+			a.refresh()
+		})
+	}()
+}
+
+func shortPath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == home {
+		return "~"
+	}
+	if strings.HasPrefix(path, home+string(os.PathSeparator)) {
+		return "~" + path[len(home):]
+	}
+	return path
 }
 
 func (a *app) hasEnv(name, key string) bool {
@@ -750,39 +1097,374 @@ func writePrivateFile(path string, data []byte) error {
 	return f.Close()
 }
 
-// importDotenv asks for a .env file, imports it into the vault, and
-// offers to delete it.
+// importForm is the dialog choosing which keys from a .env file to import.
+type importForm struct {
+	open     bool
+	vault    string
+	path     string
+	raw      []byte
+	info     os.FileInfo
+	entries  []vault.DotenvEntry
+	selected []bool
+	strip    bool
+	attach   bool
+}
+
+// importDotenv asks for a .env file, parses it, and opens the import dialog
+// to choose which keys to import into the vault.
 func (a *app) importDotenv(name string) {
+	if a.view.importBusy {
+		return
+	}
+	win := a.win
+	a.view.importGen++
+	gen := a.view.importGen
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:          a.win,
+			Parent:          win,
 			Title:           "Import .env",
 			Message:         "Choose a .env file to import into " + name + ".",
-			ButtonLabel:     "Import",
+			ButtonLabel:     "Choose",
 			ShowHiddenFiles: true,
 		})
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		data, err := os.ReadFile(paths[0])
-		var values map[string]string
+		path := paths[0]
+		data, info, err := readFileSnapshot(path)
+		var entries []vault.DotenvEntry
 		if err == nil {
-			values, err = a.vaults.Import(name, data)
+			entries, err = vault.ParseDotenv(data)
 		}
 		mygo.RunOnMain(func() {
+			if a.win == nil || a.view.importBusy || a.view.importGen != gen || a.view.page != pageVault(name) {
+				return
+			}
 			if err != nil {
 				a.view.toast = "Import failed: " + err.Error()
-				// Some values may have been set before it failed, which
-				// those shown would no longer match.
-				if a.view.revealedVault == name {
-					a.hideValues()
-				}
 				a.refresh()
 				return
 			}
-			a.imported(name, paths[0], values)
+			if len(entries) == 0 {
+				a.view.toast = "No env found in " + shortPath(path)
+				a.refresh()
+				return
+			}
+			a.openImport(name, path, data, info, entries)
+			if a.win != nil {
+				a.win.Invalidate()
+			}
 		})
 	}()
+}
+
+// openImport opens the selective import dialog for entries parsed from path.
+// When only some entries look like secrets, those are pre-selected; otherwise
+// all entries start selected.
+func (a *app) openImport(name, path string, raw []byte, info os.FileInfo, entries []vault.DotenvEntry) {
+	selected := make([]bool, len(entries))
+	likely := 0
+	for i, e := range entries {
+		if vault.LikelySecret(e.Key, e.Value) {
+			selected[i] = true
+			likely++
+		}
+	}
+	if likely == 0 {
+		for i := range selected {
+			selected[i] = true
+		}
+	}
+	a.view.importing = importForm{
+		open:     true,
+		vault:    name,
+		path:     path,
+		raw:      raw,
+		info:     info,
+		entries:  entries,
+		selected: selected,
+		strip:    true,
+		attach:   true,
+	}
+}
+
+func (a *app) importDialog(c *ui.Context) {
+	t := c.Theme()
+	f := &a.view.importing
+	busy := a.view.importBusy
+	wasOpen := f.open
+	open := f.open
+	ui.Modal(c, &open, func() {
+		count := 0
+		for _, on := range f.selected {
+			if on {
+				count++
+			}
+		}
+		partial := count > 0 && count < len(f.entries)
+		ui.Column(c).Width(520).Gap(t.Space(3)).Shrink(1).MinHeight(0).Children(func() {
+			ui.Column(c).Gap(t.Space(0.5)).Shrink(0).Children(func() {
+				ui.Text(c, "Import into "+f.vault).FontSize(t.FontSize + 3).Bold()
+				ui.Text(c, shortPath(f.path)).Font("monospace").FontSize(t.FontSize - 1).TextColor(t.TextMuted).SingleLine().Tooltip(f.path)
+			})
+			ui.Row(c).AlignItems(ui.Center).Gap(t.Space(2)).Shrink(0).Children(func() {
+				ui.Text(c, fmt.Sprintf("%d of %d selected", count, len(f.entries))).FontSize(t.FontSize - 1).TextColor(t.TextMuted).Grow(1)
+				if ui.Button(c, "All").Disabled(busy).Clicked() {
+					for i := range f.selected {
+						f.selected[i] = true
+					}
+				}
+				if ui.Button(c, "Likely secrets").Disabled(busy).Clicked() {
+					for i, e := range f.entries {
+						f.selected[i] = vault.LikelySecret(e.Key, e.Value)
+					}
+				}
+				if ui.Button(c, "None").Disabled(busy).Clicked() {
+					for i := range f.selected {
+						f.selected[i] = false
+					}
+				}
+			})
+			ui.Column(c).Shrink(1).MinHeight(0).Border(1, t.Border).Radius(t.Space(2)).Padding(t.Space(1), t.Space(3)).Children(func() {
+				ui.Scroll(c.Key("entries")).Shrink(1).MinHeight(0).MaxHeight(260).Children(func() {
+					ui.Column(c).Children(func() {
+						for i, e := range f.entries {
+							if i > 0 {
+								divider(c)
+							}
+							ui.Row(c.Key(e.Key)).AlignItems(ui.Center).Gap(t.Space(2)).Padding(t.Space(1.5), 0).Children(func() {
+								ui.Checkbox(c.Key("pick"), &f.selected[i], e.Key).Disabled(busy).Grow(1).MinWidth(0)
+								if a.hasEnv(f.vault, e.Key) {
+									ui.Text(c, "Replaces").FontSize(t.FontSize - 2).TextColor(t.Warning).
+										Padding(1, t.Space(2)).Background(t.Text.Alpha(0.06)).Radius(t.Space(1)).Shrink(0)
+								}
+							})
+						}
+					})
+				})
+			})
+			if partial {
+				ui.Column(c).Gap(t.Space(2)).Shrink(0).Children(func() {
+					ui.Checkbox(c.Key("strip"), &f.strip, "Remove imported keys from this .env file").Disabled(busy)
+					ui.Checkbox(c.Key("attach"), &f.attach, "Attach this .env file to "+f.vault+" for the remaining config").Disabled(busy)
+				})
+			}
+			ui.Row(c).Gap(t.Space(2)).Justify(ui.End).Margin(t.Space(1), 0, 0, 0).Shrink(0).Children(func() {
+				if busy {
+					ui.Spinner(c)
+				}
+				if ui.Button(c, "Cancel").Disabled(busy).Clicked() {
+					open = false
+				}
+				label := "Import"
+				if count > 0 {
+					label = fmt.Sprintf("Import %d", count)
+				}
+				if primaryButton(c, label).Disabled(busy || count == 0).Clicked() {
+					a.commitImport()
+				}
+			})
+		})
+	}).Label("Import into " + f.vault)
+	// Ignore Escape or backdrop dismiss while an import commit is running;
+	// otherwise clear plaintext bytes immediately on close.
+	if wasOpen && !open && !a.view.importBusy {
+		*f = importForm{}
+	}
+}
+
+var errEnvFileChanged = errors.New("the .env file changed while the import dialog was open, so it was left untouched")
+
+type importOutcome struct {
+	err       error
+	stripErr  error
+	attachErr error
+	refs      []string
+}
+
+func (a *app) commitImport() {
+	f := &a.view.importing
+	if a.view.importBusy {
+		return
+	}
+	chosen := make(map[string]string)
+	remove := make(map[string]bool)
+	for i, e := range f.entries {
+		if f.selected[i] {
+			chosen[e.Key] = e.Value
+			remove[e.Key] = true
+		}
+	}
+	if len(chosen) == 0 {
+		return
+	}
+	name, path, raw, info := f.vault, f.path, f.raw, f.info
+	partial := len(chosen) < len(f.entries)
+	strip, attach := partial && f.strip, partial && f.attach
+	winWasNil := a.win == nil
+	a.view.importBusy = true
+	a.view.importGen++
+	gen := a.view.importGen
+
+	work := func() importOutcome {
+		var res importOutcome
+		if res.err = a.vaults.ImportValues(name, chosen); res.err != nil {
+			return res
+		}
+		if !partial {
+			res.refs = vaultsUsingEnvFile(a.vaults.Vaults(), path)
+			return res
+		}
+		if strip {
+			stripped, err := vault.StripDotenvKeys(raw, remove)
+			if err != nil {
+				res.stripErr = err
+				return res
+			}
+			if err := rewriteUnchangedEnvFile(path, raw, info, stripped); err != nil {
+				res.stripErr = err
+				return res
+			}
+		}
+		if attach {
+			res.attachErr = a.vaults.SetEnvFile(name, path)
+		}
+		return res
+	}
+	finish := func(res importOutcome) {
+		a.view.importBusy = false
+		stale := (!winWasNil && a.win == nil) || a.view.importGen != gen
+		if res.err != nil {
+			if !stale {
+				a.view.toast = "Import failed: " + res.err.Error()
+			}
+			if a.view.revealedVault == name {
+				a.hideValues()
+			}
+			a.refresh()
+			return
+		}
+		if stale {
+			if a.view.revealedVault == name {
+				a.hideValues()
+			}
+			a.refresh()
+			return
+		}
+		a.view.importing = importForm{}
+		if !partial {
+			a.view.importedRaw, a.view.importedInfo, a.view.importedRefs = raw, info, res.refs
+			a.imported(name, path, chosen)
+			return
+		}
+		if a.view.revealed != nil && a.view.revealedVault == name {
+			maps.Copy(a.view.revealed, chosen)
+		}
+		if res.stripErr != nil {
+			a.view.toast = fmt.Sprintf("Imported %s, but %s was not modified: %v",
+				plural(len(chosen), "env", "env"), shortPath(path), res.stripErr)
+			a.refresh()
+			return
+		}
+		if res.attachErr != nil {
+			a.view.toast = fmt.Sprintf("Imported %s, but could not attach %s: %v",
+				plural(len(chosen), "env", "env"), shortPath(path), res.attachErr)
+			a.refresh()
+			return
+		}
+		notes := []string{"Imported " + plural(len(chosen), "env", "env")}
+		if strip {
+			notes = append(notes, "removed from "+filepath.Base(path))
+		}
+		if attach {
+			notes = append(notes, "attached to "+name)
+		}
+		a.view.toast = strings.Join(notes, ", ")
+		if attach || a.view.envFile.path == path {
+			a.inspectEnvFile(path)
+		}
+		a.refresh()
+	}
+
+	if winWasNil {
+		finish(work())
+		return
+	}
+	go func() {
+		res := work()
+		mygo.RunOnMain(func() { finish(res) })
+	}()
+}
+
+// readFileSnapshot reads path and its os.FileInfo from the same open file
+// descriptor so identity, mode and content are consistent.
+func readFileSnapshot(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	return data, info, nil
+}
+
+// rewriteUnchangedEnvFile replaces path atomically only if it still refers to
+// the same file with the same bytes captured in origInfo/origRaw. The temp
+// file is written and synced while 0600, then identity, content and current
+// permissions are re-checked right before chmod and rename.
+func rewriteUnchangedEnvFile(path string, origRaw []byte, origInfo os.FileInfo, data []byte) error {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".gatelock-env-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	// Re-verify symlink target, file identity, bytes and current mode right
+	// before committing the replacement.
+	targetNow, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	if filepath.Clean(targetNow) != filepath.Clean(target) {
+		tmp.Close()
+		return errEnvFileChanged
+	}
+	curRaw, curInfo, err := readFileSnapshot(target)
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	if origInfo == nil || !os.SameFile(origInfo, curInfo) || !bytes.Equal(curRaw, origRaw) {
+		tmp.Close()
+		return errEnvFileChanged
+	}
+	if err := tmp.Chmod(curInfo.Mode().Perm()); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), target)
 }
 
 // imported takes in the values imported into the vault from the file at
@@ -997,6 +1679,27 @@ func (a *app) settingsDialog(c *ui.Context, vt vault.Vault) {
 						}
 					}
 				})
+				divider(c)
+				settingRow(c, "Env file", "Plain-text defaults loaded before this vault's secrets (not encrypted or masked). Shell env and vault secrets override it.", func() {
+					if ui.Button(c, "Choose…").Clicked() {
+						a.chooseEnvFile(vt.Name)
+					}
+					if vt.EnvFile != "" && ui.Button(c, "Clear").Clicked() {
+						a.report(a.vaults.SetEnvFile(vt.Name, ""))
+						a.refresh()
+					}
+				})
+				if vt.EnvFile != "" {
+					ui.Row(c).Gap(t.Space(1.5)).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Margin(0, 0, t.Space(2.5), 0).
+						Background(t.Surface).Radius(t.Radius).Children(func() {
+						ui.Text(c, shortPath(vt.EnvFile)).Font("monospace").FontSize(t.FontSize-1).TextColor(t.TextMuted).
+							SingleLine().Grow(1).MinWidth(0).Tooltip(vt.EnvFile)
+						if iconButton(c, "copy-envfile", copyIcon, "Copy Path").Clicked() {
+							mygo.Clipboard.WriteText(vt.EnvFile)
+							v.toast = "Copied " + shortPath(vt.EnvFile)
+						}
+					})
+				}
 			})
 			group(c, "Authorization", func() {
 				mode, ttl := f.policy, f.ttl
